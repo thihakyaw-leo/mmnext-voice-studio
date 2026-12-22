@@ -22,3 +22,12 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Environment / secrets (never commit real keys)
+.env
+.env.*
+!.env.example
+
+# Firebase local state & generated PWA dev output
+.firebase/
+dev-dist/

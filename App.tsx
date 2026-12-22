@@ -48,7 +48,8 @@ import {
   deleteCharacterTranscriptInFirestore,
   saveCastingHistoryInFirestore,
   updateWorkspacePreferences,
-  saveUserApiKeyInFirestore,
+  getSessionGeminiApiKey,
+  clearLegacyCloudApiKey,
   getGeminiApiKeyHeaders,
   notifyGeminiQuotaUpdated,
   recordVoicePlayInFirestore,
@@ -389,6 +390,7 @@ const App: React.FC = () => {
   const seedingFavInFlightRef = useRef(false);
   const hydratedNamesUidRef = useRef<string | null>(null);
   const hydratedPrefsUidRef = useRef<string | null>(null);
+  const legacyKeyCleanupUidRef = useRef<string | null>(null);
   const skipNextLanguagePushRef = useRef(false);
   const lastCloudLanguageRef = useRef<'en' | 'mm' | null>(null);
 
@@ -500,23 +502,24 @@ const App: React.FC = () => {
     lastCloudLanguageRef.current = cloudPreferences.language;
   }, [user, cloudPreferences, language, setLanguage]);
 
-  // Automatically prompt for API Key upon login if user has none configured
+  // Prompt for an API key once per browser session if none is set, and
+  // purge any Gemini key older versions stored in Firestore/localStorage.
   useEffect(() => {
-    if (!authReady || !user || !cloudPreferences) return;
+    if (!authReady || !user) return;
+    if (legacyKeyCleanupUidRef.current !== user.uid) {
+      legacyKeyCleanupUidRef.current = user.uid;
+      void clearLegacyCloudApiKey(user.uid);
+    }
     try {
-      const rawLocalKey = localStorage.getItem('mmnext_user_gemini_api_key');
-      const localKey = rawLocalKey ? rawLocalKey.trim() : '';
-      const rawCloudKey = cloudPreferences.apiKey;
-      const cloudKey = typeof rawCloudKey === 'string' ? rawCloudKey.trim() : '';
-      if (!localKey && !cloudKey) {
+      // Also migrates + deletes any legacy localStorage key.
+      const sessionKey = getSessionGeminiApiKey();
+      const prompted = sessionStorage.getItem('mmnext_api_key_prompted') === '1';
+      if (!sessionKey && !prompted) {
+        sessionStorage.setItem('mmnext_api_key_prompted', '1');
         setShowApiKeyModal(true);
-      } else if (cloudKey && cloudKey !== localKey && typeof window !== 'undefined') {
-        localStorage.setItem('mmnext_user_gemini_api_key', cloudKey);
-      } else if (localKey && !cloudKey) {
-        void saveUserApiKeyInFirestore(user.uid, localKey).catch(() => {});
       }
     } catch {}
-  }, [authReady, user, cloudPreferences]);
+  }, [authReady, user]);
 
   // Push language preference changes to Firestore while signed in
   useEffect(() => {
@@ -1950,12 +1953,6 @@ const App: React.FC = () => {
       <ApiKeyModal
         isOpen={showApiKeyModal}
         onClose={() => setShowApiKeyModal(false)}
-        required={
-          !Boolean(
-            (typeof window !== 'undefined' ? localStorage.getItem('mmnext_user_gemini_api_key') : '') ||
-              cloudPreferences?.apiKey
-          )
-        }
       />
 
       <ShareVoiceModal

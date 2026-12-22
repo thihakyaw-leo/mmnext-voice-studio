@@ -13,6 +13,13 @@ import { VOICE_DATA } from "./constants";
 import { getBurmeseDefaultSampleSpec } from "./burmeseSamples";
 import type { Voice } from "./types";
 
+// Load local .env if present (production hosts inject real env vars).
+try {
+  (process as any).loadEnvFile?.();
+} catch {
+  // No .env file — rely on the host environment.
+}
+
 const VOICE_BY_NAME = new Map(VOICE_DATA.map((v) => [v.name, v]));
 
 class BoundedMap<K, V> extends Map<K, V> {
@@ -82,6 +89,129 @@ function resolveModel(model?: string): string {
     throw new Error(`Disallowed model: ${candidate}`);
   }
   return candidate;
+}
+
+
+// --- Gemini proxy hardening -------------------------------------------------
+// The proxy must not be a generic pass-through to the server's API key.
+// Only the config the app actually uses is forwarded, output size is capped,
+// inline data is size-limited, and expensive media generation is BYOK-only.
+const MAX_OUTPUT_TOKENS_CAP = 8192;
+const MAX_INLINE_DATA_CHARS = 1_000_000; // ~750KB decoded, per part
+const MAX_TOTAL_CONTENT_CHARS = 2_000_000;
+const MAX_HISTORY_ENTRIES = 50;
+
+const ALLOWED_CONFIG_KEYS = new Set([
+  "temperature", "topP", "topK", "candidateCount", "maxOutputTokens",
+  "stopSequences", "responseMimeType", "responseSchema", "responseJsonSchema",
+  "systemInstruction", "seed", "presencePenalty", "frequencyPenalty",
+  "responseLogprobs", "logprobs", "speechConfig", "responseModalities",
+  "mediaResolution", "thinkingConfig",
+]);
+
+function httpError(status: number, message: string): any {
+  const err: any = new Error(message);
+  err.status = status;
+  return err;
+}
+
+/** Whitelist generation config; drop tools and anything not listed. */
+function sanitizeGenConfig(config: any): any {
+  if (!config || typeof config !== "object" || Array.isArray(config)) return undefined;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(config)) {
+    if (!ALLOWED_CONFIG_KEYS.has(k)) continue; // drops tools, toolConfig, etc.
+    out[k] = v;
+  }
+  if (typeof out.maxOutputTokens === "number") {
+    out.maxOutputTokens = Math.min(Math.max(1, Math.floor(out.maxOutputTokens)), MAX_OUTPUT_TOKENS_CAP);
+  } else if (out.maxOutputTokens !== undefined) {
+    delete out.maxOutputTokens;
+  }
+  if (typeof out.candidateCount === "number") {
+    out.candidateCount = Math.min(Math.max(1, Math.floor(out.candidateCount)), 4);
+  }
+  if (Array.isArray(out.stopSequences)) {
+    out.stopSequences = out.stopSequences.filter((x: any) => typeof x === "string").slice(0, 8);
+  }
+  return out;
+}
+
+/** Reject oversized inline data / content before it reaches Gemini. */
+function assertContentSizeLimits(value: any): void {
+  let total = 0;
+  const walk = (v: any, depth: number): void => {
+    if (depth > 12 || v == null) return;
+    if (typeof v === "string") {
+      total += v.length;
+      if (total > MAX_TOTAL_CONTENT_CHARS) {
+        throw httpError(413, "Request content is too large.");
+      }
+      return;
+    }
+    if (Array.isArray(v)) {
+      if (v.length > 200) throw httpError(413, "Too many content parts.");
+      v.forEach((x) => walk(x, depth + 1));
+      return;
+    }
+    if (typeof v === "object") {
+      const inline = v.inlineData ?? v.inline_data;
+      if (inline && typeof inline.data === "string" && inline.data.length > MAX_INLINE_DATA_CHARS) {
+        throw httpError(413, "Inline data part is too large.");
+      }
+      Object.values(v).forEach((x) => walk(x, depth + 1));
+    }
+  };
+  walk(value, 0);
+}
+
+/** Build the only generateContent payload shape the server will forward. */
+function sanitizeGenerateBody(body: any): any {
+  assertContentSizeLimits(body?.contents);
+  assertContentSizeLimits(body?.config?.systemInstruction);
+  return {
+    contents: body?.contents,
+    config: sanitizeGenConfig(body?.config),
+  };
+}
+
+function sanitizeChatParts(body: any) {
+  const history = Array.isArray(body?.history) ? body.history.slice(-MAX_HISTORY_ENTRIES) : undefined;
+  assertContentSizeLimits(history);
+  assertContentSizeLimits(body?.message);
+  assertContentSizeLimits(body?.config?.systemInstruction);
+  return {
+    config: sanitizeGenConfig(body?.config),
+    history,
+    message: body?.message,
+    msgConfig: sanitizeGenConfig(body?.msgConfig),
+  };
+}
+
+/** Weighted daily-quota cost by model class (server key only). */
+function quotaWeightForModel(model: string): number {
+  const m = model.replace(/^models\//, "");
+  if (m.startsWith("veo-")) return 40;
+  if (m.startsWith("imagen-")) return 10;
+  if (m.startsWith("lyria-")) return 10;
+  if (m.includes("tts")) return 2;
+  if (/-pro\b|-pro-|argon|carbon|neon/.test(m)) return 5;
+  return 1;
+}
+
+function isMediaModel(model: string): boolean {
+  return /^(?:models\/)?(?:imagen-|veo-|lyria-)/.test(model);
+}
+
+/** Image/video/music generation must run on the user's own key. */
+function requireUserApiKey(req: any, feature: string): string {
+  if (!hasUserSuppliedApiKey(req)) {
+    throw httpError(
+      403,
+      `${feature} requires your own Gemini API key. Add one in the API Key settings; the studio's shared key only covers text, casting and speech.`
+    );
+  }
+  return assertValidApiKey(getClientApiKey(req));
 }
 
 const aqEndpointModeCache = new BoundedMap<string, "gemini" | "vertex">(200);
@@ -564,7 +694,7 @@ function getQuotaSnapshot(uid: string) {
   };
 }
 
-function tryConsumeDailyQuota(uid: string): { ok: boolean; error?: string } {
+function tryConsumeDailyQuota(uid: string, weight = 1): { ok: boolean; error?: string } {
   const state = ensureCurrentQuotaDay();
   const userUsed = Number(state.byUser[uid] || 0);
 
@@ -575,21 +705,21 @@ function tryConsumeDailyQuota(uid: string): { ok: boolean; error?: string } {
         "Gemini Daily Free Limit has been reached for today. Cached voices still play; live AI/TTS resets at midnight PT.",
     };
   }
-  if (state.globalUsed >= GEMINI_DAILY_FREE_LIMIT) {
+  if (state.globalUsed + weight > GEMINI_DAILY_FREE_LIMIT) {
     return {
       ok: false,
       error: `Studio's Gemini Daily Free Limit (${GEMINI_DAILY_FREE_LIMIT}/day) has been reached. Resets at midnight PT.`,
     };
   }
-  if (userUsed >= GEMINI_USER_DAILY_LIMIT) {
+  if (userUsed + weight > GEMINI_USER_DAILY_LIMIT) {
     return {
       ok: false,
       error: `Your daily free Gemini limit (${GEMINI_USER_DAILY_LIMIT}/day) has been reached. Resets at midnight PT.`,
     };
   }
 
-  state.globalUsed += 1;
-  state.byUser[uid] = userUsed + 1;
+  state.globalUsed += weight;
+  state.byUser[uid] = userUsed + weight;
   saveDailyQuotaState();
   return { ok: true };
 }
@@ -617,6 +747,103 @@ function getClientKey(req: any): string {
     .filter(Boolean);
   const xff = xffParts.length >= 2 ? xffParts[xffParts.length - 2] : (xffParts[0] || "");
   return `ip:${xff || req?.ip || req?.socket?.remoteAddress || "unknown"}`;
+}
+
+
+// --- Rate limiting (uid + IP) and per-user concurrency cap ------------------
+const rateLimitBuckets = new BoundedMap<string, { count: number; resetAt: number }>(5000);
+
+function rateLimit(opts: { windowMs: number; max: number; name: string }) {
+  return (req: any, res: any, next: any) => {
+    const uid = req.authUser?.uid ? `uid:${req.authUser.uid}` : "anon";
+    const key = `${opts.name}:${uid}:${getClientKey(req)}`;
+    const now = Date.now();
+    let bucket = rateLimitBuckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + opts.windowMs };
+      rateLimitBuckets.set(key, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.count > opts.max) {
+      const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfter));
+      return res.status(429).json({
+        error: `Too many requests. Please wait ${retryAfter}s and try again.`,
+      });
+    }
+    next();
+  };
+}
+
+const inFlightByUser = new Map<string, number>();
+function concurrencyLimit(maxPerUser: number) {
+  return (req: any, res: any, next: any) => {
+    const uid = req.authUser?.uid || getClientKey(req);
+    const current = inFlightByUser.get(uid) || 0;
+    if (current >= maxPerUser) {
+      return res.status(429).json({
+        error: "Too many AI requests in progress. Please wait for one to finish.",
+      });
+    }
+    inFlightByUser.set(uid, current + 1);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      const n = (inFlightByUser.get(uid) || 1) - 1;
+      if (n <= 0) inFlightByUser.delete(uid);
+      else inFlightByUser.set(uid, n);
+    };
+    res.on("finish", release);
+    res.on("close", release);
+    next();
+  };
+}
+
+function securityHeaders(req: any, res: any, next: any) {
+  const isProd = process.env.NODE_ENV === "production";
+  const csp = [
+    "default-src 'self'",
+    isProd
+      ? "script-src 'self' https://apis.google.com https://www.gstatic.com"
+      : "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://apis.google.com https://www.gstatic.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    "img-src 'self' data: blob: https://*.googleusercontent.com https://www.gstatic.com",
+    "media-src 'self' blob: data:",
+    "connect-src 'self' https://*.googleapis.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://apis.google.com https://accounts.google.com https://*.firebaseio.com wss://*.firebaseio.com https://*.google-analytics.com https://*.analytics.google.com" +
+      (isProd ? "" : " ws: http://localhost:*"),
+    "frame-src https://accounts.google.com https://*.firebaseapp.com https://drive.google.com https://docs.google.com",
+    "worker-src 'self' blob:",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+  res.setHeader("Content-Security-Policy", csp);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  const proto = String(req.headers?.["x-forwarded-proto"] || "").split(",")[0].trim();
+  if (isProd && (req.secure || proto === "https")) {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+  next();
+}
+
+/** Per-route JSON body limit + dangerous-key stripping. */
+function jsonBody(limit: string) {
+  return [
+    express.json({ limit }),
+    (req: any, _res: any, next: any) => {
+      if (req.body && typeof req.body === "object") {
+        req.body = stripHttpOptions(req.body);
+      }
+      next();
+    },
+  ];
 }
 
 function ensureWavBuffer(rawBuffer: Buffer, mimeType?: string): Buffer {
@@ -667,14 +894,8 @@ async function startServer() {
   app.set("trust proxy", 2);
   const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: "50mb" }));
-  app.use(express.urlencoded({ limit: "50mb", extended: true }));
-  app.use((req, _res, next) => {
-    if (req.body && typeof req.body === "object") {
-      req.body = stripHttpOptions(req.body);
-    }
-    next();
-  });
+  app.disable("x-powered-by");
+  app.use(securityHeaders);
 
   for (const dir of ["examples", "assets", "public"]) {
     const dirPath = path.join(process.cwd(), dir);
@@ -683,17 +904,17 @@ async function startServer() {
     }
   }
 
-  app.get("/api/health", (_req, res) => {
+  app.get("/api/health", rateLimit({ windowMs: 60_000, max: 60, name: "health" }), (_req, res) => {
     res.json({ status: "ok" });
   });
 
-  app.get("/api/quota", requireAuthenticatedUser, (req: any, res) => {
+  app.get("/api/quota", requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 60, name: "quota" }), (req: any, res) => {
     const uid = req.authUser.uid;
     res.setHeader("Cache-Control", "no-store");
     return res.json(getQuotaSnapshot(uid));
   });
 
-  app.post("/api/validate-api-key", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.post("/api/validate-api-key", jsonBody("16kb"), requireAuthenticatedUser, rateLimit({ windowMs: 600_000, max: 10, name: "validate-key" }), async (req: any, res): Promise<any> => {
     try {
       const candidate =
         typeof req.body?.apiKey === "string" ? req.body.apiKey.trim() : getClientApiKey(req);
@@ -886,7 +1107,7 @@ async function fetchVoiceSampleBuffer(
   }
 
   if (uid && !isUserKey) {
-    const quota = tryConsumeDailyQuota(uid);
+    const quota = tryConsumeDailyQuota(uid, quotaWeightForModel("gemini-3.8-flash-lite-tts"));
     if (!quota.ok) {
       const qErr: any = new Error(quota.error);
       qErr.status = 429;
@@ -922,7 +1143,7 @@ async function fetchVoiceSampleBuffer(
   }
 }
 
-  app.get("/api/voice-sample/:voiceName", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.get("/api/voice-sample/:voiceName", requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 120, name: "voice-sample" }), concurrencyLimit(4), async (req: any, res): Promise<any> => {
     try {
       const rawName = typeof req.params?.voiceName === "string" ? req.params.voiceName.trim() : "";
       const voice = VOICE_BY_NAME.get(rawName);
@@ -942,11 +1163,11 @@ async function fetchVoiceSampleBuffer(
     }
   });
 
-  app.post("/api/favorites-zip", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.post("/api/favorites-zip", jsonBody("64kb"), requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 10, name: "favorites-zip" }), concurrencyLimit(2), async (req: any, res): Promise<any> => {
     try {
       const reqApiKey = getClientApiKey(req);
       const isUserKey = hasUserSuppliedApiKey(req);
-      const requestedNames = Array.isArray(req.body?.voiceNames) ? req.body.voiceNames : [];
+      const requestedNames = Array.isArray(req.body?.voiceNames) ? req.body.voiceNames.slice(0, 50) : [];
       const seen = new Set<string>();
       const targetVoices = [];
 
@@ -1005,7 +1226,7 @@ async function fetchVoiceSampleBuffer(
     }
   });
 
-  app.post("/api/tts", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.post("/api/tts", jsonBody("64kb"), requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 30, name: "tts" }), concurrencyLimit(3), async (req: any, res): Promise<any> => {
     try {
       const isUserKey = hasUserSuppliedApiKey(req);
       const apiKey = assertValidApiKey(getClientApiKey(req));
@@ -1022,7 +1243,10 @@ async function fetchVoiceSampleBuffer(
       }
 
       if (!isUserKey) {
-        const quota = tryConsumeDailyQuota(req.authUser.uid);
+        const quota = tryConsumeDailyQuota(
+          req.authUser.uid,
+          quotaWeightForModel("gemini-3.8-flash-lite-tts")
+        );
         if (!quota.ok) {
           return res.status(429).json({ error: quota.error });
         }
@@ -1050,19 +1274,23 @@ async function fetchVoiceSampleBuffer(
     }
   });
 
-  app.post("/api/generate-content", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.post("/api/generate-content", jsonBody("1mb"), requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 30, name: "generate" }), concurrencyLimit(3), async (req: any, res): Promise<any> => {
     try {
       const isUserKey = hasUserSuppliedApiKey(req);
+      const primaryModel = resolveModel(req.body?.model);
+      if (!isUserKey && isMediaModel(primaryModel)) {
+        throw httpError(403, "Image, video and music models require your own Gemini API key.");
+      }
       const apiKey = assertValidApiKey(getClientApiKey(req));
+      const payload = sanitizeGenerateBody(req.body);
       if (!isUserKey) {
-        const quota = tryConsumeDailyQuota(req.authUser.uid);
+        const quota = tryConsumeDailyQuota(req.authUser.uid, quotaWeightForModel(primaryModel));
         if (!quota.ok) {
           return res.status(429).json({ error: quota.error });
         }
       }
-      const primaryModel = resolveModel(req.body?.model);
       const response = await runWithModelFallback(apiKey, primaryModel, (ai, model) =>
-        ai.models.generateContent({ ...req.body, model })
+        ai.models.generateContent({ ...payload, model })
       );
       return res.json(serializeGenerateContentResponse(response));
     } catch (error: any) {
@@ -1075,19 +1303,23 @@ async function fetchVoiceSampleBuffer(
     }
   });
 
-  app.post("/api/generate-content-stream", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.post("/api/generate-content-stream", jsonBody("1mb"), requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 30, name: "generate" }), concurrencyLimit(3), async (req: any, res): Promise<any> => {
     try {
       const isUserKey = hasUserSuppliedApiKey(req);
+      const primaryModel = resolveModel(req.body?.model);
+      if (!isUserKey && isMediaModel(primaryModel)) {
+        throw httpError(403, "Image, video and music models require your own Gemini API key.");
+      }
       const apiKey = assertValidApiKey(getClientApiKey(req));
+      const payload = sanitizeGenerateBody(req.body);
       if (!isUserKey) {
-        const quota = tryConsumeDailyQuota(req.authUser.uid);
+        const quota = tryConsumeDailyQuota(req.authUser.uid, quotaWeightForModel(primaryModel));
         if (!quota.ok) {
           return res.status(429).json({ error: quota.error });
         }
       }
-      const primaryModel = resolveModel(req.body?.model);
       const stream = await runWithModelFallback(apiKey, primaryModel, (ai, model) =>
-        ai.models.generateContentStream({ ...req.body, model })
+        ai.models.generateContentStream({ ...payload, model })
       );
       res.setHeader("Content-Type", "application/x-ndjson");
       res.setHeader("Cache-Control", "no-cache");
@@ -1109,18 +1341,22 @@ async function fetchVoiceSampleBuffer(
     }
   });
 
-  app.post("/api/chat-message", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.post("/api/chat-message", jsonBody("1mb"), requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 30, name: "chat" }), concurrencyLimit(3), async (req: any, res): Promise<any> => {
     try {
       const isUserKey = hasUserSuppliedApiKey(req);
+      const { sessionId, model } = req.body || {};
+      const primaryModel = resolveModel(model);
+      if (!isUserKey && isMediaModel(primaryModel)) {
+        throw httpError(403, "Image, video and music models require your own Gemini API key.");
+      }
       const apiKey = assertValidApiKey(getClientApiKey(req));
+      const { config, history, message, msgConfig } = sanitizeChatParts(req.body);
       if (!isUserKey) {
-        const quota = tryConsumeDailyQuota(req.authUser.uid);
+        const quota = tryConsumeDailyQuota(req.authUser.uid, quotaWeightForModel(primaryModel));
         if (!quota.ok) {
           return res.status(429).json({ error: quota.error });
         }
       }
-      const { sessionId, model, config, history, message, msgConfig } = req.body || {};
-      const primaryModel = resolveModel(model);
       const chatKey = sessionId ? `${req.authUser.uid}:${String(sessionId).slice(0, 128)}` : "";
       const response = await runWithModelFallback(apiKey, primaryModel, async (ai, activeModel, isVertex) => {
         const modeKey = chatKey ? `${chatKey}:${activeModel}:${isVertex ? "v" : "g"}` : "";
@@ -1147,18 +1383,22 @@ async function fetchVoiceSampleBuffer(
     }
   });
 
-  app.post("/api/chat-stream", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.post("/api/chat-stream", jsonBody("1mb"), requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 30, name: "chat" }), concurrencyLimit(3), async (req: any, res): Promise<any> => {
     try {
       const isUserKey = hasUserSuppliedApiKey(req);
+      const { sessionId, model } = req.body || {};
+      const primaryModel = resolveModel(model);
+      if (!isUserKey && isMediaModel(primaryModel)) {
+        throw httpError(403, "Image, video and music models require your own Gemini API key.");
+      }
       const apiKey = assertValidApiKey(getClientApiKey(req));
+      const { config, history, message, msgConfig } = sanitizeChatParts(req.body);
       if (!isUserKey) {
-        const quota = tryConsumeDailyQuota(req.authUser.uid);
+        const quota = tryConsumeDailyQuota(req.authUser.uid, quotaWeightForModel(primaryModel));
         if (!quota.ok) {
           return res.status(429).json({ error: quota.error });
         }
       }
-      const { sessionId, model, config, history, message, msgConfig } = req.body || {};
-      const primaryModel = resolveModel(model);
       const chatKey = sessionId ? `${req.authUser.uid}:${String(sessionId).slice(0, 128)}` : "";
       const stream = await runWithModelFallback(apiKey, primaryModel, async (ai, activeModel, isVertex) => {
         const modeKey = chatKey ? `${chatKey}:${activeModel}:${isVertex ? "v" : "g"}` : "";
@@ -1194,15 +1434,20 @@ async function fetchVoiceSampleBuffer(
     }
   });
 
-  app.post("/api/generate-images", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.post("/api/generate-images", jsonBody("2mb"), requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 20, name: "images" }), concurrencyLimit(2), async (req: any, res): Promise<any> => {
     try {
-      const apiKey = assertValidApiKey(getClientApiKey(req));
-      const quota = tryConsumeDailyQuota(req.authUser.uid);
-      if (!quota.ok) {
-        return res.status(429).json({ error: quota.error });
+      const apiKey = requireUserApiKey(req, "Image generation");
+      assertContentSizeLimits(req.body?.prompt);
+      const imgConfig = { ...(req.body?.config || {}) };
+      if (typeof imgConfig.numberOfImages === "number") {
+        imgConfig.numberOfImages = Math.min(Math.max(1, Math.floor(imgConfig.numberOfImages)), 4);
       }
       const response = await runWithApiKeyClient(apiKey, (ai) =>
-        ai.models.generateImages({ ...req.body, model: resolveModel(req.body?.model || "imagen-3.0-generate-002") })
+        ai.models.generateImages({
+          model: resolveModel(req.body?.model || "imagen-3.0-generate-002"),
+          prompt: typeof req.body?.prompt === "string" ? req.body.prompt.slice(0, 4000) : "",
+          config: imgConfig,
+        })
       );
       return res.json(response);
     } catch (error: any) {
@@ -1215,18 +1460,17 @@ async function fetchVoiceSampleBuffer(
     }
   });
 
-  app.post("/api/generate-videos", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.post("/api/generate-videos", jsonBody("2mb"), requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 10, name: "videos" }), concurrencyLimit(2), async (req: any, res): Promise<any> => {
     try {
-      const apiKey = assertValidApiKey(getClientApiKey(req));
-      const quota = tryConsumeDailyQuota(req.authUser.uid);
-      if (!quota.ok) {
-        return res.status(429).json({ error: quota.error });
-      }
-      const body = { ...req.body };
-      delete body.video;
-      if (body.video && typeof body.video === 'object') { const c = { ...body.video }; delete c.uri; delete c.videoUri; body.video = Object.keys(c).length ? c : undefined; }
-      delete body.source;
-      body.model = resolveModel(body.model || "veo-3.1-fast-generate-preview");
+      const apiKey = requireUserApiKey(req, "Video generation");
+      assertContentSizeLimits(req.body?.prompt);
+      assertContentSizeLimits(req.body?.image);
+      const body: any = {
+        model: resolveModel(req.body?.model || "veo-3.1-fast-generate-preview"),
+        prompt: typeof req.body?.prompt === "string" ? req.body.prompt.slice(0, 4000) : undefined,
+        image: req.body?.image,
+        config: req.body?.config && typeof req.body.config === "object" ? req.body.config : undefined,
+      };
       const op = await runWithApiKeyClient(apiKey, (ai) => ai.models.generateVideos(body));
       if (op.name) {
         videoOps.set(op.name, { op, ownerKey: req.authUser.uid });
@@ -1248,9 +1492,9 @@ async function fetchVoiceSampleBuffer(
     }
   });
 
-  app.post("/api/videos-operation", requireAuthenticatedUser, async (req: any, res): Promise<any> => {
+  app.post("/api/videos-operation", jsonBody("64kb"), requireAuthenticatedUser, rateLimit({ windowMs: 60_000, max: 60, name: "video-op" }), async (req: any, res): Promise<any> => {
     try {
-      const apiKey = assertValidApiKey(getClientApiKey(req));
+      const apiKey = requireUserApiKey(req, "Video generation");
       const opName = req.body?.operation?.name;
       const storedOp = opName ? videoOps.get(opName) : undefined;
       if (!storedOp || storedOp.ownerKey !== req.authUser.uid) {
@@ -1287,6 +1531,17 @@ async function fetchVoiceSampleBuffer(
 
   app.get("/api/video-download", (_req, res) => {
     res.status(404).json({ error: "Video download is not enabled for this applet." });
+  });
+
+  // JSON errors for oversized / malformed request bodies (per-route limits).
+  app.use((err: any, _req: any, res: any, next: any) => {
+    if (err?.type === "entity.too.large") {
+      return res.status(413).json({ error: "Request body is too large." });
+    }
+    if (err instanceof SyntaxError && "body" in err) {
+      return res.status(400).json({ error: "Malformed JSON body." });
+    }
+    return next(err);
   });
 
   if (process.env.NODE_ENV !== "production") {

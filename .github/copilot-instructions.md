@@ -4,12 +4,12 @@
 
 | Command | Description |
 |---------|-------------|
-| `pnpm dev` | Starts development server with `tsx server.ts` |
-| `pnpm build` | Builds the project: `vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs` |
-| `pnpm start` | Starts production server with `node dist/server.cjs` |
-| `pnpm preview` | Previews the production build with `vite preview` |
-| `pnpm lint` | Runs TypeScript type checking as linting: `tsc --noEmit` |
-| `pnpm test` | No test script configured - add tests in `src/` and configure in `package.json` |
+| `bun run dev` | Starts development server with `tsx server.ts` |
+| `bun run build` | Builds the project: `vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs` |
+| `bun run start` | Starts production server with `node dist/server.cjs` |
+| `bun run preview` | Previews the production build with `vite preview` |
+| `bun run lint` | Runs TypeScript type checking as linting: `tsc --noEmit` |
+| `bun run test` | No test script configured - add tests in `src/` and configure in `package.json` |
 
 ## High-Level Architecture
 

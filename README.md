@@ -76,7 +76,7 @@ mmnext-voice-studio/
 ### 1. Install Dependencies
 
 ```bash
-npm install
+bun install
 ```
 
 ### 2. Configure Environment
@@ -96,7 +96,7 @@ GEMINI_API_KEY="your-gemini-api-key-here"
 ### 3. Run Development Server
 
 ```bash
-npm run dev
+bun run dev
 ```
 
 The application runs at `http://localhost:3000`.
@@ -104,8 +104,8 @@ The application runs at `http://localhost:3000`.
 ### 4. Production Build
 
 ```bash
-npm run build
-npm start
+bun run build
+bun run start
 ```
 
 ## License
