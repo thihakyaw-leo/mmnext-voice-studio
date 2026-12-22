@@ -220,13 +220,70 @@ export async function connectGoogleDrivePopup(): Promise<{ user: User; accessTok
   return { user: result.user, accessToken };
 }
 
+
+// --- User Gemini API key: session-only storage ------------------------------
+// The key is NEVER synced to Firestore and NEVER kept in localStorage.
+// sessionStorage survives a page reload in the same tab but is cleared when
+// the tab/browser session ends, so a shared device does not retain the key.
+// (Trade-off: the user re-enters the key in a new tab/session.)
+export const GEMINI_API_KEY_SESSION_KEY = 'mmnext_user_gemini_api_key';
+
+export function getSessionGeminiApiKey(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const sessionKey = (sessionStorage.getItem(GEMINI_API_KEY_SESSION_KEY) || '').trim();
+    if (sessionKey) return sessionKey;
+    // One-time migration: move any legacy localStorage key into the session
+    // and delete the persistent copy.
+    const legacy = (localStorage.getItem(GEMINI_API_KEY_SESSION_KEY) || '').trim();
+    if (legacy) {
+      sessionStorage.setItem(GEMINI_API_KEY_SESSION_KEY, legacy);
+      localStorage.removeItem(GEMINI_API_KEY_SESSION_KEY);
+      return legacy;
+    }
+  } catch {}
+  return '';
+}
+
+export function setSessionGeminiApiKey(apiKey: string | null): void {
+  if (typeof window === 'undefined') return;
+  const trimmed = (apiKey || '').trim();
+  if (trimmed.length > MAX_API_KEY_LENGTH) {
+    throw new Error(`API key exceeds maximum allowed length (${MAX_API_KEY_LENGTH} characters).`);
+  }
+  try {
+    if (trimmed) sessionStorage.setItem(GEMINI_API_KEY_SESSION_KEY, trimmed);
+    else sessionStorage.removeItem(GEMINI_API_KEY_SESSION_KEY);
+    // Always purge any legacy persistent copy.
+    localStorage.removeItem(GEMINI_API_KEY_SESSION_KEY);
+  } catch {}
+}
+
+export function hasSessionGeminiApiKey(): boolean {
+  return getSessionGeminiApiKey().length > 0;
+}
+
+/**
+ * Remove a Gemini API key stored in Firestore by older versions of the app.
+ * New versions never write the key to Firestore; this only nulls the legacy
+ * field so plaintext keys do not linger in the cloud.
+ */
+export async function clearLegacyCloudApiKey(userId: string): Promise<void> {
+  if (!isSafeId(userId)) return;
+  const userRef = doc(db, 'users', userId);
+  try {
+    const snap = await getDoc(userRef);
+    if (snap.exists() && typeof snap.data().apiKey === 'string' && snap.data().apiKey) {
+      await updateDoc(userRef, { apiKey: null, updatedAt: serverTimestamp() });
+    }
+  } catch {
+    // Best-effort cleanup; never block sign-in on it.
+  }
+}
+
 export async function signOutFromFirebase(): Promise<void> {
   clearGoogleDriveAccessToken();
-  if (typeof window !== 'undefined') {
-    try {
-      localStorage.removeItem('mmnext_user_gemini_api_key');
-    } catch {}
-  }
+  setSessionGeminiApiKey(null);
   await signOut(auth);
 }
 
@@ -245,7 +302,6 @@ export interface UserWorkspacePrefs {
   language: Language;
   isDarkMode: boolean;
   visualizerVariant: VisualizerVariant;
-  apiKey?: string | null;
 }
 
 export interface CastingHistoryRecord extends AiRecommendation {
@@ -288,7 +344,6 @@ export async function ensureUserWorkspace(
         data.visualizerVariant === 'bars' || data.visualizerVariant === 'mirror'
           ? data.visualizerVariant
           : 'wave',
-      apiKey: typeof data.apiKey === 'string' ? data.apiKey : null,
     };
   }
 
@@ -310,7 +365,6 @@ export async function ensureUserWorkspace(
       language,
       isDarkMode: Boolean(defaults.isDarkMode),
       visualizerVariant,
-      apiKey: null,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -318,7 +372,7 @@ export async function ensureUserWorkspace(
     handleFirestoreError(error, OperationType.CREATE, userPath);
   }
 
-  return { language, isDarkMode: Boolean(defaults.isDarkMode), visualizerVariant, apiKey: null };
+  return { language, isDarkMode: Boolean(defaults.isDarkMode), visualizerVariant };
 }
 
 export async function updateWorkspacePreferences(
@@ -722,7 +776,6 @@ export function subscribeUserData(
           data.visualizerVariant === 'bars' || data.visualizerVariant === 'mirror'
             ? data.visualizerVariant
             : 'wave',
-        apiKey: typeof data.apiKey === 'string' ? data.apiKey : null,
       });
     },
     (error) => {
@@ -940,51 +993,6 @@ export async function getFirebaseAuthHeaders(forceRefresh = false): Promise<Reco
   }
 }
 
-export async function saveUserApiKeyInFirestore(userId: string, apiKey: string): Promise<void> {
-  if (!isSafeId(userId)) return;
-  const userPath = `users/${userId}`;
-  const userRef = doc(db, 'users', userId);
-  const trimmed = apiKey.trim();
-  if (trimmed.length > MAX_API_KEY_LENGTH) {
-    throw new Error(`API key exceeds maximum allowed length (${MAX_API_KEY_LENGTH} characters).`);
-  }
-  try {
-    const existingSnap = await getDoc(userRef);
-    if (existingSnap.exists()) {
-      await updateDoc(userRef, {
-        apiKey: trimmed ? trimmed : null,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const currentUser = auth.currentUser;
-      const displayName = clampNonEmptyString(
-        currentUser?.displayName || 'Voice Studio User',
-        MAX_DISPLAY_NAME_LENGTH,
-        'Voice Studio User'
-      );
-      await setDoc(userRef, {
-        userId,
-        displayName,
-        language: 'en',
-        isDarkMode: false,
-        visualizerVariant: 'wave',
-        apiKey: trimmed ? trimmed : null,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-    if (typeof window !== 'undefined') {
-      if (trimmed) {
-        localStorage.setItem('mmnext_user_gemini_api_key', trimmed);
-      } else {
-        localStorage.removeItem('mmnext_user_gemini_api_key');
-      }
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, userPath);
-  }
-}
-
 export async function getGeminiApiKeyHeaders(forceRefresh = false): Promise<Record<string, string>> {
   const currentUser = auth.currentUser;
   const authHeaders: Record<string, string> = {};
@@ -995,8 +1003,7 @@ export async function getGeminiApiKeyHeaders(forceRefresh = false): Promise<Reco
     } catch {}
   }
   try {
-    const localKey = typeof window !== 'undefined' ? localStorage.getItem('mmnext_user_gemini_api_key') : '';
-    const trimmedKey = localKey ? localKey.trim() : '';
+    const trimmedKey = getSessionGeminiApiKey();
     if (trimmedKey && (trimmedKey.startsWith('AIza') || trimmedKey.startsWith('AQ.'))) {
       authHeaders['X-Gemini-Api-Key'] = trimmedKey;
     }

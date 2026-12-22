@@ -3,20 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// Least-privilege: drive.file only grants access to files this app creates
+// or that the user explicitly picks with the Google Picker. It cannot read
+// the rest of the user's Drive. (Previously 13 broad Drive scopes.)
 export const GOOGLE_DRIVE_SCOPES = [
-  'https://www.googleapis.com/auth/drive',
-  'https://www.googleapis.com/auth/drive.activity',
-  'https://www.googleapis.com/auth/drive.activity.readonly',
-  'https://www.googleapis.com/auth/drive.appdata',
-  'https://www.googleapis.com/auth/drive.apps.readonly',
   'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/drive.install',
-  'https://www.googleapis.com/auth/drive.meet.readonly',
-  'https://www.googleapis.com/auth/drive.metadata',
-  'https://www.googleapis.com/auth/drive.metadata.readonly',
-  'https://www.googleapis.com/auth/drive.photos.readonly',
-  'https://www.googleapis.com/auth/drive.readonly',
-  'https://www.googleapis.com/auth/drive.scripts',
 ] as const;
 
 export const STUDIO_DRIVE_FOLDER_NAME = 'MMNext Studio';

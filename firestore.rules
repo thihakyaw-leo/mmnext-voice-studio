@@ -48,7 +48,7 @@ service cloud.firestore {
     }
 
     // --- Validation Blueprints ---
-    function isValidUserWorkspace(data, userId) {
+    function isValidUserWorkspace(data, userId, allowLegacyApiKey) {
       return data.keys().hasAll([
           'userId',
           'displayName',
@@ -80,7 +80,9 @@ service cloud.firestore {
         data.isDarkMode is bool &&
         data.visualizerVariant is string &&
         data.visualizerVariant in ['wave', 'bars', 'mirror'] &&
-        (!data.keys().hasAll(['apiKey']) || data.apiKey == null || (data.apiKey is string && data.apiKey.size() >= 1 && data.apiKey.size() <= 512)) &&
+        // Gemini API keys are no longer stored in Firestore. Only a null/absent
+        // value is accepted, except an unchanged legacy value during cleanup.
+        (!data.keys().hasAll(['apiKey']) || data.apiKey == null || allowLegacyApiKey) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -208,12 +210,17 @@ service cloud.firestore {
       allow list: if false;
       allow create: if isValidId(userId) &&
         isOwner(userId) &&
-        isValidUserWorkspace(incoming(), userId) &&
+        isValidUserWorkspace(incoming(), userId, false) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(userId) &&
         isOwner(userId) &&
-        isValidUserWorkspace(incoming(), userId) &&
+        isValidUserWorkspace(incoming(), userId,
+          existing().get('apiKey', null) is string &&
+          incoming().get('apiKey', null) == existing().get('apiKey', null)) &&
+        // apiKey may only be cleared (to null/absent), never set to a value.
+        (!incoming().diff(existing()).affectedKeys().hasAll(['apiKey']) ||
+          incoming().get('apiKey', null) == null) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&

@@ -7,7 +7,12 @@ import React, { useState, useEffect } from 'react';
 import { Key, ExternalLink, Check, AlertCircle, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useFirebase } from './FirebaseProvider';
-import { getFirebaseAuthHeaders, saveUserApiKeyInFirestore } from '../firebase';
+import {
+  getFirebaseAuthHeaders,
+  getSessionGeminiApiKey,
+  setSessionGeminiApiKey,
+  clearLegacyCloudApiKey,
+} from '../firebase';
 
 interface ApiKeyModalProps {
   isOpen: boolean;
@@ -17,24 +22,22 @@ interface ApiKeyModalProps {
 
 export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, required = false }) => {
   const { language } = useI18n();
-  const { user, cloudPreferences } = useFirebase();
+  const { user } = useFirebase();
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const [hasSavedKey, setHasSavedKey] = useState(false);
   useEffect(() => {
     if (isOpen) {
-      try {
-        const local = localStorage.getItem('mmnext_user_gemini_api_key') || '';
-        setApiKeyInput(local || cloudPreferences?.apiKey || '');
-      } catch {
-        setApiKeyInput(cloudPreferences?.apiKey || '');
-      }
+      const sessionKey = getSessionGeminiApiKey();
+      setApiKeyInput(sessionKey);
+      setHasSavedKey(Boolean(sessionKey));
       setSuccessMsg(false);
       setErrorMsg(null);
     }
-  }, [isOpen, cloudPreferences?.apiKey]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -121,11 +124,10 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, requi
         );
       }
 
-      if (user) {
-        await saveUserApiKeyInFirestore(user.uid, trimmed);
-      } else {
-        localStorage.setItem('mmnext_user_gemini_api_key', trimmed);
-      }
+      // Session-only: never synced to Firestore or localStorage.
+      setSessionGeminiApiKey(trimmed);
+      setHasSavedKey(true);
+      if (user) void clearLegacyCloudApiKey(user.uid);
       setSuccessMsg(true);
       setTimeout(() => {
         setSuccessMsg(false);
@@ -136,6 +138,19 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, requi
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleClearKey = async () => {
+    setSessionGeminiApiKey(null);
+    setApiKeyInput('');
+    setHasSavedKey(false);
+    setErrorMsg(null);
+    if (user) await clearLegacyCloudApiKey(user.uid);
+    setSuccessMsg(true);
+    setTimeout(() => {
+      setSuccessMsg(false);
+      onClose();
+    }, 900);
   };
 
   return (
@@ -211,7 +226,23 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({ isOpen, onClose, requi
             </a>
           </div>
 
+          <p className="text-xs text-[#5B7469] dark:text-[#8DA399]">
+            {language === 'mm'
+              ? 'Key ကို ဒီ browser session အတွင်းမှာပဲ သိမ်းထားပြီး cloud သို့မဟုတ် localStorage ထဲ မသိမ်းပါ။ Tab ပိတ်လိုက်ရင် ပြန်ထည့်ရပါမယ်။'
+              : 'Your key is kept only for this browser session — never synced to the cloud or localStorage. You will re-enter it in a new tab/session.'}
+          </p>
+
           <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#D9CEB8] dark:border-[#C6A259]/20">
+            {hasSavedKey && (
+              <button
+                type="button"
+                onClick={handleClearKey}
+                disabled={saving}
+                className="mr-auto px-4 py-2.5 rounded-xl text-sm font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors disabled:opacity-50"
+              >
+                {language === 'mm' ? 'Key ဖျက်မည်' : 'Remove key'}
+              </button>
+            )}
             {!required && (
               <button
                 type="button"
